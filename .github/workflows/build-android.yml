@@ -1,0 +1,101 @@
+name: Build Android
+
+# 在 GitHub 托管的 ubuntu-22.04 runner 上编译 Android ARM64 安装包（已自动签名，可直接安装）。
+# 触发方式：手动（workflow_dispatch）或打 v* 标签时自动构建。
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+env:
+  CI: "true"
+
+jobs:
+  android:
+    name: Android (arm64-v8a apk)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装系统基础依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libssl-dev curl unzip
+
+      - name: 配置 Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: 配置 Android SDK 与 NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-34 build-tools;34.0.0 ndk;26.3.11579264"
+
+      - name: 导出 Android 环境变量
+        run: |
+          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> $GITHUB_ENV
+          echo "NDK_HOME=$ANDROID_SDK_ROOT/ndk/26.3.11579264" >> $GITHUB_ENV
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: 安装 Rust 及 Android ARM64 编译目标
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: 安装前端依赖
+        run: pnpm install --frozen-lockfile
+
+      - name: 初始化 Tauri Android 工程（若尚未初始化）
+        run: |
+          if [ ! -d "src-tauri/gen/android" ]; then
+            pnpm tauri android init --ci
+          fi
+
+      - name: 构建 Android Release APK (aarch64)
+        run: pnpm tauri android build --apk --target aarch64
+
+      - name: 对 APK 进行签名（确保手机可直接安装）
+        run: |
+          mkdir -p artifacts
+          RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          echo "找到原始 APK: $RAW_APK"
+
+          # 生成一次性签名密钥
+          keytool -genkeypair -v \
+            -keystore debug-release.keystore \
+            -alias hghub \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass 123456 -keypass 123456 \
+            -dname "CN=HGhub, OU=Personal, O=GitHub, L=City, ST=State, C=CN"
+
+          # 对齐并签名
+          "$ANDROID_SDK_ROOT/build-tools/34.0.0/zipalign" -v -p 4 "$RAW_APK" aligned.apk
+          "$ANDROID_SDK_ROOT/build-tools/34.0.0/apksigner" sign \
+            --ks debug-release.keystore \
+            --ks-key-alias hghub \
+            --ks-pass pass:123456 \
+            --key-pass pass:123456 \
+            --out artifacts/HGhub-android-arm64-signed.apk \
+            aligned.apk
+
+          ls -lh artifacts
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: HGhub-android-arm64
+          path: artifacts/HGhub-android-arm64-signed.apk
